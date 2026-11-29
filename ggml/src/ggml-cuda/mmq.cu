@@ -134,11 +134,11 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_pr
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
-        int * nthreads_best = nullptr) {
+        int * nthreads_best = nullptr, const int J_limit = 128) {
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
-    for (int J = 8; J <= 128 && ntiles_J_best > 1; J += 8) {
+    for (int J = 8; J <= J_limit && ntiles_J_best > 1; J += 8) {
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
         if (config.type == GGML_TYPE_COUNT) {
             continue;
@@ -255,7 +255,23 @@ void ggml_cuda_mul_mat_q(
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
         }
 
-        J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+        // Narrower dense tiles use fewer registers for these two gfx1151 formats.
+        // The indexed path already sizes its tile to the average tokens per expert.
+        if (!ids && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && ncols_opt >= 128 &&
+            (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q8_0)) {
+            static const bool limit_dense_j = [] {
+                const char * value = std::getenv("GGML_HIP_HALO_MMQ_DENSE_J_MAX");
+                return value && strcmp(value, "64") == 0;
+            }();
+            if (limit_dense_j) {
+                J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best, 64);
+            }
+        }
+#endif
+        if (J_best == 0) {
+            J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        }
     }
     GGML_ASSERT(J_best > 0);
 
