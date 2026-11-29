@@ -725,7 +725,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int split_waves = 0>
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int split_waves = 0, bool pair_rows = false>
 __launch_bounds__((split_waves ? split_waves : calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters))*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -744,7 +744,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
     constexpr int nwarps = split_waves ? split_waves : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int rows_per_cuda_block = pair_rows ? 2 : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    static_assert(!pair_rows || nwarps == 1);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -907,7 +908,9 @@ static __global__ void mul_mat_vec_q(
             }
         }
     }
-    __syncthreads();
+    if constexpr (!pair_rows) {
+        __syncthreads();
+    }
     if (threadIdx.y > 0) {
         return;
     }
@@ -1143,16 +1146,16 @@ template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
         const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false,
-        const int split_waves = 0) {
+        const int split_waves = 0, const bool pair_rows = false) {
     const int nwarps = split_waves ? split_waves : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    const int rpb = pair_rows ? 2 : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(warp_size, nwarps, 1);
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, int split_waves = 0>
+template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, int split_waves = 0, bool pair_rows = false>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1167,7 +1170,7 @@ static void mul_mat_vec_q_switch_fusion(
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, split_waves>, launch_params,
+            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, split_waves, pair_rows>, launch_params,
                  vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1178,7 +1181,7 @@ static void mul_mat_vec_q_switch_fusion(
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, split_waves>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, split_waves, pair_rows>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1322,15 +1325,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
-    const auto launch = [&](auto columns, auto small_k_tag, auto halve_iters_tag, auto split) {
+    const auto launch = [&](auto columns, auto small_k_tag, auto halve_iters_tag, auto split, auto pair) {
         constexpr int cols = decltype(columns)::value;
         constexpr bool small_k = decltype(small_k_tag)::value;
         constexpr bool halve_iters = decltype(halve_iters_tag)::value;
         constexpr int split_waves = decltype(split)::value;
+        constexpr bool pair_rows = decltype(pair)::value;
 
         const auto dims = calc_launch_params<type>(cols, nrows_x, nchannels_dst + (cols == 1 && fusion.shared_up != nullptr),
-                                                    nsamples_dst, warp_size, table_id, small_k, halve_iters, split_waves);
-        mul_mat_vec_q_switch_fusion<type, cols, small_k, halve_iters, split_waves>(
+                                                    nsamples_dst, warp_size, table_id, small_k, halve_iters, split_waves, pair_rows);
+        mul_mat_vec_q_switch_fusion<type, cols, small_k, halve_iters, split_waves, pair_rows>(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
             channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
             stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, stream);
@@ -1340,6 +1344,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
 #ifdef GGML_HIP_HALO_MMVQ_STUDY
         if constexpr (type == GGML_TYPE_Q4_K && decltype(columns)::value <= MMVQ_MAX_BATCH_SIZE) {
             if (cc == HALO_GFX1151 && !has_ids && nchannels_x == 1 && nsamples_x == 1) {
+                if constexpr (decltype(columns)::value == 1) {
+                    static const bool pair = [] {
+                        const char * value = std::getenv("GGML_HIP_HALO_Q4_K_ROW_PAIR");
+                        return value && strcmp(value, "1") == 0;
+                    }();
+                    if (pair && nrows_x % 2 == 0) {
+                        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 1>{}, std::true_type{});
+                        return;
+                    }
+                }
                 static const int waves = [] {
                     const char * value = std::getenv("GGML_HIP_HALO_Q4_K_KSPLIT");
                     return value && strcmp(value, "2") == 0 ? 2 : value && strcmp(value, "4") == 0 ? 4 : 0;
@@ -1348,16 +1362,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 // Use the wider block only when each wave gets at least two full iterations.
                 if (blocks && blocks_per_row_x >= 2 * blocks && blocks_per_row_x % blocks == 0) {
                     if (waves == 2) {
-                        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{});
+                        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{}, std::false_type{});
                     } else {
-                        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 4>{});
+                        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 4>{}, std::false_type{});
                     }
                     return;
                 }
             }
         }
 #endif
-        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{}, std::false_type{});
     };
 
     switch (ncols_dst) {
@@ -1369,9 +1383,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, false);
 
             if (should_use_small_k(1)) {
-                launch(one_column{}, std::true_type{}, std::false_type{}, no_split{});
+                launch(one_column{}, std::true_type{}, std::false_type{}, no_split{}, std::false_type{});
             } else if (should_halve_iters()) {
-                launch(one_column{}, std::false_type{}, std::bool_constant<promoted>{}, no_split{});
+                launch(one_column{}, std::false_type{}, std::bool_constant<promoted>{}, no_split{}, std::false_type{});
             } else {
                 launch_dense(one_column{});
             }
