@@ -726,9 +726,14 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
 }
 
 static constexpr int MMVQ_ROW_PAIR = 3;
+static constexpr int MMVQ_ROW_UNROLL_ONE = 5;
+static constexpr int MMVQ_ROW_UNROLL_TWO = 6;
 
 static constexpr __host__ __device__ int mmvq_row_waves(int layout) {
-    return layout == MMVQ_ROW_PAIR ? 1 : layout;
+    if (layout == MMVQ_ROW_PAIR || layout == MMVQ_ROW_UNROLL_ONE) {
+        return 1;
+    }
+    return layout == MMVQ_ROW_UNROLL_TWO ? 2 : layout;
 }
 
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int split_waves = 0, int row_layout = 0>
@@ -855,7 +860,7 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
-    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    const auto accumulate_k_block = [&](const int kbx) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
 
         // x block quant index when casting the quants to int
@@ -895,6 +900,17 @@ static __global__ void mul_mat_vec_q(
                     }
                 }
             }
+        }
+    };
+
+    if constexpr (row_layout == MMVQ_ROW_UNROLL_ONE || row_layout == MMVQ_ROW_UNROLL_TWO) {
+#pragma unroll 2
+        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            accumulate_k_block(kbx);
+        }
+    } else {
+        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            accumulate_k_block(kbx);
         }
     }
 
@@ -1381,6 +1397,20 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 }
                 // Each wave preserves the original reduction order for its row.
                 if (wave_rows != 0 && nrows_x % wave_rows == 0) {
+                    if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q8_0) {
+                        static const bool unroll = [] {
+                            const char * value = std::getenv("GGML_HIP_HALO_MMVQ_UNROLL");
+                            return value && strcmp(value, "1") == 0;
+                        }();
+                        if (unroll && wave_rows == 1) {
+                            grouped(std::integral_constant<int, MMVQ_ROW_UNROLL_ONE>{});
+                            return;
+                        }
+                        if (unroll && wave_rows == 2) {
+                            grouped(std::integral_constant<int, MMVQ_ROW_UNROLL_TWO>{});
+                            return;
+                        }
+                    }
                     switch (wave_rows) {
                         case 1: grouped(std::integral_constant<int, 1>{}); break;
                         case 2: grouped(std::integral_constant<int, 2>{}); break;
