@@ -5,6 +5,8 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <cstring>
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -792,6 +794,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             }
         } else {
             if (Q->ne[1] <= 2) {
+#ifdef GGML_USE_HIP
+                if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && n_kv >= 8192 &&
+                        gqa_opt_applies && gqa_ratio >= 4 &&
+                        (Q->ne[0] == 128 || Q->ne[0] == 256) &&
+                        K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+                    static const bool halo_q8_tile = [] {
+                        const char * value = std::getenv("GGML_HIP_HALO_Q8_FA_TILE");
+                        return value && std::strcmp(value, "1") == 0;
+                    }();
+                    if (halo_q8_tile) {
+                        return BEST_FATTN_KERNEL_TILE;
+                    }
+                }
+#endif
                 return BEST_FATTN_KERNEL_VEC;
             }
         }

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -16,6 +17,33 @@
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
+}
+
+static bool kv_uses_halo_padding(ggml_backend_dev_t dev) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("LLAMA_KV_ROW_PAD");
+        return value && std::strcmp(value, "128") == 0;
+    }();
+    if (!enabled || !dev) {
+        return false;
+    }
+
+    using is_halo_fn = bool (*)(ggml_backend_dev_t);
+    const auto reg = ggml_backend_dev_backend_reg(dev);
+    const auto is_halo = reinterpret_cast<is_halo_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_hip_dev_is_gfx1151"));
+    return is_halo && is_halo(dev);
+}
+
+// Visit logical bytes only so state files are independent of the allocation stride.
+template <typename F>
+static void kv_row_spans(ggml_tensor * t, size_t first, size_t end, size_t row_bytes, F span) {
+    if (t->nb[1] == row_bytes) {
+        span(first * row_bytes, (end - first) * row_bytes);
+    } else {
+        for (size_t row = first; row < end; ++row) {
+            span(row * t->nb[1], row_bytes);
+        }
+    }
 }
 
 // orthonormal Walsh-Hadamard rotation matrix
@@ -210,11 +238,12 @@ llama_kv_cache::llama_kv_cache(
         const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
 
         const char * dev_name = "CPU";
+        ggml_backend_dev_t dev = nullptr;
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -232,6 +261,19 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+
+        if (!v_trans && !is_indexer && !is_mla && kv_uses_halo_padding(dev)) {
+            for (ggml_tensor * t : {k, v}) {
+                if (t && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) &&
+                        t->nb[1] >= 2048 && (t->nb[1] & (t->nb[1] - 1)) == 0) {
+                    t->nb[1] += 128;
+                    t->nb[2] = t->nb[1] * kv_size;
+                    t->nb[3] = t->nb[2] * n_stream;
+                    LLAMA_LOG_DEBUG("%s: layer %d %s cache row stride = %zu bytes\n",
+                            __func__, il, t == k ? "K" : "V", t->nb[1]);
+                }
+            }
+        }
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -1408,19 +1450,16 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
-    const uint64_t n_embd_k_gqa = k->ne[0];
-
-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    assert(k->ne[0] == hparams.n_embd_k_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     return ggml_view_4d(ctx, k,
             hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
-            ggml_row_size(k->type, n_embd_k_gqa),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            k->nb[1],
+            k->nb[2],
+            k->nb[2]*sinfo.s0);
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1441,9 +1480,9 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
         return ggml_view_4d(ctx, v,
                 hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns,
                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
-                ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+                v->nb[1],
+                v->nb[2],
+                v->nb[2]*sinfo.s0);
     }
 
     // note: v->nb[1] > v->nb[2]
@@ -1503,7 +1542,9 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
         assert(kv_size    == k->ne[1]);
 
         // merge the buffer across all streams because the idxs are global
-        k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
+        k = ggml_is_contiguous(k)
+            ? ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream)
+            : ggml_view_2d(ctx, k, n_embd_gqa, kv_size*n_stream, k->nb[1], 0);
     }
 
     // store the current K values into the cache
@@ -1539,7 +1580,9 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             assert(kv_size    == v->ne[1]);
 
             // merge the buffer across all streams because the idxs are global
-            v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
+            v = ggml_is_contiguous(v)
+                ? ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream)
+                : ggml_view_2d(ctx, v, n_embd_gqa, kv_size*n_stream, v->nb[1], 0);
         }
 
         return ggml_set_rows(ctx, v, v_cur, v_idxs);
@@ -2254,7 +2297,7 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
             ggml_view_3d(ctx, k,
                 rp.n_rot, n_head_kv, n_cells,
                 ggml_row_size(k->type, n_embd_head_k),
-                ggml_row_size(k->type, n_embd_k_gqa),
+                k->nb[1],
                 ggml_row_size(k->type, rp.n_offs));
 
         return ggml_rope_ext_inplace(ctx, k_rope,
@@ -2558,9 +2601,9 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         // Read each range of cells of k_size length and write out
         for (const auto & range : cr.data) {
-            const size_t range_size = range.second - range.first;
-            const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            kv_row_spans(k, range.first, range.second, k_size_row, [&](size_t offset, size_t bytes) {
+                io.write_tensor(k, offset, bytes);
+            });
         }
     }
 
@@ -2585,9 +2628,9 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             // Read each range of cells of v_size length and write out
             for (const auto & range : cr.data) {
-                const size_t range_size = range.second - range.first;
-                const size_t buf_size = range_size * v_size_row;
-                io.write_tensor(v, range.first * v_size_row, buf_size);
+                kv_row_spans(v, range.first, range.second, v_size_row, [&](size_t offset, size_t bytes) {
+                    io.write_tensor(v, offset, bytes);
+                });
             }
         }
     } else {
@@ -2890,7 +2933,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            kv_row_spans(k, r.from, r.to, k_size_row, [&](size_t offset, size_t bytes) {
+                io.read_tensor(k, offset, bytes);
+            });
         }
     }
 
@@ -2924,7 +2969,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             }
 
             for (const auto & r : runs) {
-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+                kv_row_spans(v, r.from, r.to, v_size_row, [&](size_t offset, size_t bytes) {
+                    io.read_tensor(v, offset, bytes);
+                });
             }
         }
     } else {
@@ -3035,10 +3082,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
         if (is_contiguous) {
-            ggml_backend_tensor_memset(k, 0, sinfo.head() * k_size_row, cell_count * k_size_row);
+            const size_t bytes = (cell_count - 1) * k->nb[1] + k_size_row;
+            ggml_backend_tensor_memset(k, 0, sinfo.head() * k->nb[1], bytes);
         } else {
             for (uint32_t i = 0; i < cell_count; ++i) {
-                ggml_backend_tensor_memset(k, 0, sinfo.idxs[0][i] * k_size_row, k_size_row);
+                ggml_backend_tensor_memset(k, 0, sinfo.idxs[0][i] * k->nb[1], k_size_row);
             }
         }
     }
@@ -3057,10 +3105,11 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
             const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
 
             if (is_contiguous) {
-                ggml_backend_tensor_memset(v, 0, sinfo.head() * v_size_row, cell_count * v_size_row);
+                const size_t bytes = (cell_count - 1) * v->nb[1] + v_size_row;
+                ggml_backend_tensor_memset(v, 0, sinfo.head() * v->nb[1], bytes);
             } else {
                 for (uint32_t i = 0; i < cell_count; ++i) {
-                    ggml_backend_tensor_memset(v, 0, sinfo.idxs[0][i] * v_size_row, v_size_row);
+                    ggml_backend_tensor_memset(v, 0, sinfo.idxs[0][i] * v->nb[1], v_size_row);
                 }
             }
         } else {
