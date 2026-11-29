@@ -81,7 +81,7 @@ endif()
 
 add_compile_definitions(GGML_USE_HIP)
 
-option(GGML_HIP_HALO_MMVQ_STUDY "Build optional gfx1151 Q4_K MMVQ variants" OFF)
+option(GGML_HIP_HALO_MMVQ_STUDY "Build optional gfx1151 MMVQ variants" OFF)
 if (GGML_HIP_HALO_MMVQ_STUDY)
     if (CXX_IS_HIPCC OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
         message(FATAL_ERROR "GGML_HIP_HALO_MMVQ_STUDY requires a native gfx1151 HIP build")
