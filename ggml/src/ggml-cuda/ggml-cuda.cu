@@ -3085,9 +3085,15 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+#if defined(GGML_USE_HIP)
+    // An unused backend has no pending work and needs no stream allocation.
+    const cudaStream_t stream = cuda_ctx->streams[cuda_ctx->device][cuda_ctx->curr_stream_no];
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+#else
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-
-    GGML_UNUSED(backend);
+#endif
 }
 
 #ifdef USE_CUDA_GRAPH
