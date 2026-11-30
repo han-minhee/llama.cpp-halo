@@ -2266,6 +2266,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+    if (ggml_cuda_halo_use_dense_mmvq(src0, cc, ne11)) {
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
+#endif
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
@@ -4823,7 +4829,20 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#ifdef GGML_USE_HIP
+static bool ggml_backend_hip_dev_is_gfx1151(ggml_backend_dev_t dev) {
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    const auto & info = ggml_cuda_info().devices[ctx->device];
+    return info.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && info.type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+#ifdef GGML_USE_HIP
+    if (strcmp(name, "ggml_backend_hip_dev_is_gfx1151") == 0) {
+        return (void *)ggml_backend_hip_dev_is_gfx1151;
+    }
+#endif
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

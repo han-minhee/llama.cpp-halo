@@ -4,6 +4,8 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -88,6 +90,28 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         default:                return 1;
     }
 }
+
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+static constexpr int HALO_GFX1151 = GGML_CUDA_CC_OFFSET_AMD + 0x1151;
+static constexpr int HALO_DENSE_MMVQ_MAX = 12;
+
+bool ggml_cuda_halo_use_dense_mmvq(const ggml_tensor * weights, int cc, int64_t columns) {
+    if (cc != HALO_GFX1151 || weights->type != GGML_TYPE_Q4_K || !ggml_is_matrix(weights) ||
+            columns < 1 || columns > HALO_DENSE_MMVQ_MAX) {
+        return false;
+    }
+    static const int limit = [] {
+        const char * value = std::getenv("GGML_HIP_HALO_DENSE_MMVQ_MAX");
+        if (!value) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long n = std::strtol(value, &end, 10);
+        return *end == '\0' && n >= MMVQ_MAX_BATCH_SIZE && n <= HALO_DENSE_MMVQ_MAX ? static_cast<int>(n) : 0;
+    }();
+    return columns <= limit;
+}
+#endif
 
 enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_GENERIC = 0,
@@ -701,8 +725,19 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+static constexpr int MMVQ_ROW_PAIR = 3;
+static constexpr int MMVQ_ROW_UNROLL_ONE = 5;
+static constexpr int MMVQ_ROW_UNROLL_TWO = 6;
+
+static constexpr __host__ __device__ int mmvq_row_waves(int layout) {
+    if (layout == MMVQ_ROW_PAIR || layout == MMVQ_ROW_UNROLL_ONE) {
+        return 1;
+    }
+    return layout == MMVQ_ROW_UNROLL_TWO ? 2 : layout;
+}
+
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int split_waves = 0, int row_layout = 0>
+__launch_bounds__((row_layout ? mmvq_row_waves(row_layout) : split_waves ? split_waves : calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters))*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -719,14 +754,16 @@ static __global__ void mul_mat_vec_q(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int nwarps = split_waves ? split_waves : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+    constexpr int row_waves = mmvq_row_waves(row_layout);
+    constexpr int rows_per_cuda_block = row_layout == MMVQ_ROW_PAIR ? 2 :
+        calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
-    const     int tid = warp_size*threadIdx.y + threadIdx.x;
-    const     int row0 = rows_per_cuda_block*blockIdx.x;
+    const int tid = row_waves ? threadIdx.x : warp_size*threadIdx.y + threadIdx.x;
+    const int row0 = rows_per_cuda_block*(row_waves ? row_waves*blockIdx.x + threadIdx.y : blockIdx.x);
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
 
@@ -789,7 +826,7 @@ static __global__ void mul_mat_vec_q(
         // 1. Hide latency by prefetching bias, gates and scales here
         // 2. load only on threads that won't die after partial sum calculation
         const uint32_t channel_bias = ids ? channel_x : channel_dst;
-        if (threadIdx.x < rows_per_cuda_block && threadIdx.y == 0 &&
+        if (threadIdx.x < rows_per_cuda_block && (row_waves || threadIdx.y == 0) &&
             (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
             if (use_bias) {
                 x_bias = x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
@@ -823,7 +860,7 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
-    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    const auto accumulate_k_block = [&](const int kbx) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
 
         // x block quant index when casting the quants to int
@@ -864,28 +901,41 @@ static __global__ void mul_mat_vec_q(
                 }
             }
         }
+    };
+
+    if constexpr (row_layout == MMVQ_ROW_UNROLL_ONE || row_layout == MMVQ_ROW_UNROLL_TWO) {
+#pragma unroll 2
+        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            accumulate_k_block(kbx);
+        }
+    } else {
+        for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+            accumulate_k_block(kbx);
+        }
     }
 
     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
 
-    if (threadIdx.y > 0) {
+    if constexpr (row_waves == 0) {
+        if (threadIdx.y > 0) {
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+            for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
-                if constexpr (has_fusion) {
-                    if (use_gate) {
-                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
+                        }
                     }
                 }
             }
         }
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) {
-        return;
+        __syncthreads();
+        if (threadIdx.y > 0) {
+            return;
+        }
     }
 
     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
@@ -1118,16 +1168,19 @@ static __global__ void mul_mat_vec_q_moe(
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
-    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false,
+        const int split_waves = 0, const int row_layout = 0) {
+    const int nwarps = split_waves ? split_waves : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+    const int row_waves = mmvq_row_waves(row_layout);
+    const int rpb = row_layout == MMVQ_ROW_PAIR ? 2 :
+        row_waves ? row_waves : calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
-    const dim3 block_dims(warp_size, nwarps, 1);
+    const dim3 block_dims(warp_size, row_waves ? row_waves : nwarps, 1);
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
+template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, int split_waves = 0, int row_layout = 0>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1142,7 +1195,7 @@ static void mul_mat_vec_q_switch_fusion(
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
+            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, split_waves, row_layout>, launch_params,
                  vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1153,7 +1206,7 @@ static void mul_mat_vec_q_switch_fusion(
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, split_waves, row_layout>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1203,7 +1256,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE ||
+                (!ids && type == GGML_TYPE_Q4_K && ncols_dst <= HALO_DENSE_MMVQ_MAX));
+#else
     GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+#endif
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -1292,94 +1350,138 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    const auto launch = [&](auto columns, auto small_k_tag, auto halve_iters_tag, auto split, auto rows) {
+        constexpr int cols = decltype(columns)::value;
+        constexpr bool small_k = decltype(small_k_tag)::value;
+        constexpr bool halve_iters = decltype(halve_iters_tag)::value;
+        constexpr int split_waves = decltype(split)::value;
+        constexpr int row_layout = decltype(rows)::value;
+
+        const auto dims = calc_launch_params<type>(cols, nrows_x, nchannels_dst + (cols == 1 && fusion.shared_up != nullptr),
+                                                    nsamples_dst, warp_size, table_id, small_k, halve_iters, split_waves, row_layout);
+        mul_mat_vec_q_switch_fusion<type, cols, small_k, halve_iters, split_waves, row_layout>(
+            vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+            stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride, stream);
+    };
+
+    const auto launch_dense = [&](auto columns) {
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+        if constexpr (decltype(columns)::value == 1 &&
+                      (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+                       type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ4_NL ||
+                       type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4)) {
+            if (cc == HALO_GFX1151 && nsamples_x == 1 && (has_ids || nchannels_x == 1)) {
+                static const int wave_rows = [] {
+                    const char * value = std::getenv("GGML_HIP_HALO_MMVQ_ROW_WAVES");
+                    if (value && value[0] != '\0' && value[1] == '\0') {
+                        switch (value[0]) {
+                            case '1': return 1;
+                            case '2': return 2;
+                            case '4': return 4;
+                        }
+                    }
+                    return 0;
+                }();
+                using no_split = std::integral_constant<int, 0>;
+                const auto grouped = [&](auto rows) {
+                    launch(columns, std::false_type{}, std::false_type{}, no_split{}, rows);
+                };
+                static const bool pair = [] {
+                    const char * value = std::getenv("GGML_HIP_HALO_MMVQ_ROW_PAIR");
+                    return value && strcmp(value, "1") == 0;
+                }();
+                if (type != GGML_TYPE_NVFP4 && pair && nrows_x % 2 == 0) {
+                    grouped(std::integral_constant<int, MMVQ_ROW_PAIR>{});
+                    return;
+                }
+                // Each wave preserves the original reduction order for its row.
+                if (wave_rows != 0 && nrows_x % wave_rows == 0) {
+                    if constexpr (type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q8_0) {
+                        static const bool unroll = [] {
+                            const char * value = std::getenv("GGML_HIP_HALO_MMVQ_UNROLL");
+                            return value && strcmp(value, "1") == 0;
+                        }();
+                        if (unroll && wave_rows == 1) {
+                            grouped(std::integral_constant<int, MMVQ_ROW_UNROLL_ONE>{});
+                            return;
+                        }
+                        if (unroll && wave_rows == 2) {
+                            grouped(std::integral_constant<int, MMVQ_ROW_UNROLL_TWO>{});
+                            return;
+                        }
+                    }
+                    switch (wave_rows) {
+                        case 1: grouped(std::integral_constant<int, 1>{}); break;
+                        case 2: grouped(std::integral_constant<int, 2>{}); break;
+                        case 4: grouped(std::integral_constant<int, 4>{}); break;
+                    }
+                    return;
+                }
+            }
+        }
+        if constexpr (type == GGML_TYPE_Q4_K && decltype(columns)::value <= MMVQ_MAX_BATCH_SIZE) {
+            if (cc == HALO_GFX1151 && !has_ids && nchannels_x == 1 && nsamples_x == 1) {
+                static const int waves = [] {
+                    const char * value = std::getenv("GGML_HIP_HALO_Q4_K_KSPLIT");
+                    return value && strcmp(value, "2") == 0 ? 2 : value && strcmp(value, "4") == 0 ? 4 : 0;
+                }();
+                const int blocks = waves * blocks_per_iter_1warp;
+                // Use the wider block only when each wave gets at least two full iterations.
+                if (blocks && blocks_per_row_x >= 2 * blocks && blocks_per_row_x % blocks == 0) {
+                    if (waves == 2) {
+                        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{});
+                    } else {
+                        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 0>{});
+                    }
+                    return;
+                }
+            }
+        }
+#endif
+        launch(columns, std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    };
+
     switch (ncols_dst) {
         case 1: {
-            // static, else MSVC lambda capture breaks the constexpr uses below
-            static constexpr int c_ncols_dst = 1;
+            using one_column = std::integral_constant<int, 1>;
+            using no_split = std::integral_constant<int, 0>;
+            constexpr bool promoted =
+                calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) !=
+                calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, false);
 
-            // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
-            const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
-                constexpr bool c_small_k = decltype(small_k_tag)::value;
-                // Types the table does not promote would compile a second, identical kernel.
-                constexpr bool c_promoted =
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
-
-                constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
-
-                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
-                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
-                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
-                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
-                    stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
-                    stream);
-            };
-
-            if (should_use_small_k(c_ncols_dst)) {
-                launch(std::true_type{},  std::false_type{});
+            if (should_use_small_k(1)) {
+                launch(one_column{}, std::true_type{}, std::false_type{}, no_split{}, no_split{});
             } else if (should_halve_iters()) {
-                launch(std::false_type{}, std::true_type{});
+                launch(one_column{}, std::false_type{}, std::bool_constant<promoted>{}, no_split{}, no_split{});
             } else {
-                launch(std::false_type{}, std::false_type{});
+                launch_dense(one_column{});
             }
         } break;
-        case 2: {
-            constexpr int c_ncols_dst = 2;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 3: {
-            constexpr int c_ncols_dst = 3;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 4: {
-            constexpr int c_ncols_dst = 4;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 5: {
-            constexpr int c_ncols_dst = 5;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 6: {
-            constexpr int c_ncols_dst = 6;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 7: {
-            constexpr int c_ncols_dst = 7;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 8: {
-            constexpr int c_ncols_dst = 8;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
+        case 2: launch_dense(std::integral_constant<int, 2>{}); break;
+        case 3: launch_dense(std::integral_constant<int, 3>{}); break;
+        case 4: launch_dense(std::integral_constant<int, 4>{}); break;
+        case 5: launch_dense(std::integral_constant<int, 5>{}); break;
+        case 6: launch_dense(std::integral_constant<int, 6>{}); break;
+        case 7: launch_dense(std::integral_constant<int, 7>{}); break;
+        case 8: launch_dense(std::integral_constant<int, 8>{}); break;
+
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+        case  9:
+        case 10:
+        case 11:
+        case 12:
+            if constexpr (type == GGML_TYPE_Q4_K) {
+                switch (ncols_dst) {
+                    case  9: launch_dense(std::integral_constant<int,  9>{}); break;
+                    case 10: launch_dense(std::integral_constant<int, 10>{}); break;
+                    case 11: launch_dense(std::integral_constant<int, 11>{}); break;
+                    case 12: launch_dense(std::integral_constant<int, 12>{}); break;
+                }
+                break;
+            }
+            GGML_ABORT("unsupported dense MMVQ type");
+#endif
         default:
             GGML_ABORT("fatal error");
     }
