@@ -1429,7 +1429,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     const char * value = std::getenv("GGML_HIP_HALO_MMVQ_ROW_PAIR");
                     return value && strcmp(value, "1") == 0;
                 }();
-                if (type != GGML_TYPE_NVFP4 && pair && nrows_x % 2 == 0) {
+                bool use_pair = pair;
+                if constexpr (type == GGML_TYPE_Q4_K) {
+                    static const bool q4_k_pair = [] {
+                        const char * value = std::getenv("GGML_HIP_HALO_Q4_K_ROW_PAIR");
+                        return value && strcmp(value, "1") == 0;
+                    }();
+                    use_pair = use_pair || (!has_ids && q4_k_pair);
+                }
+                if (type != GGML_TYPE_NVFP4 && use_pair && nrows_x % 2 == 0) {
                     grouped(std::integral_constant<int, MMVQ_ROW_PAIR>{});
                     return;
                 }
