@@ -1406,8 +1406,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const auto launch_dense = [&](auto columns) {
 #ifdef GGML_HIP_HALO_MMVQ_STUDY
         if constexpr (decltype(columns)::value == 1 &&
-                      (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-                       type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ1_S || type == GGML_TYPE_IQ4_NL ||
+                      (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
+                       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ1_S ||
+                       type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL ||
                        type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4)) {
             if (cc == HALO_GFX1151 && nsamples_x == 1 && (has_ids || nchannels_x == 1)) {
                 static const int wave_rows = [] {
