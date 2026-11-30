@@ -1458,10 +1458,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 }
             }
         }
-        if constexpr (type == GGML_TYPE_Q4_K && decltype(columns)::value <= MMVQ_MAX_BATCH_SIZE) {
+        constexpr int cols = decltype(columns)::value;
+        if constexpr ((type == GGML_TYPE_Q4_K && cols <= MMVQ_MAX_BATCH_SIZE) ||
+                      (cols == 1 && (type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS))) {
             if (cc == HALO_GFX1151 && !has_ids && nchannels_x == 1 && nsamples_x == 1) {
                 static const int waves = [] {
-                    const char * value = std::getenv("GGML_HIP_HALO_Q4_K_KSPLIT");
+                    const char * key = "GGML_HIP_HALO_Q4_K_KSPLIT";
+                    if constexpr (type == GGML_TYPE_Q5_K) {
+                        key = "GGML_HIP_HALO_Q5_K_KSPLIT";
+                    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
+                        key = "GGML_HIP_HALO_IQ4_XS_KSPLIT";
+                    }
+                    const char * value = std::getenv(key);
                     return value && strcmp(value, "2") == 0 ? 2 : value && strcmp(value, "4") == 0 ? 4 : 0;
                 }();
                 const int blocks = waves * blocks_per_iter_1warp;
