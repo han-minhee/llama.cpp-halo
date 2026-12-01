@@ -162,13 +162,22 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(AMD_WMMA_256B_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float dA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                dA[n][l] = x_df[i*sram_stride + k0/QI8_0];
+            }
         }
 
 #pragma unroll
@@ -191,9 +200,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    const float dA = x_df[i*sram_stride + k0/QI8_0];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA*dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l]*dB;
                 }
             }
         }
@@ -331,13 +338,22 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(AMD_WMMA_256B_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
         const int k0 = k00 + k01;
 
-        tile_A A[ntx];
+        tile_A   A[ntx];
+        float2 dmA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                dmA[n][l] = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
+            }
         }
 
 #pragma unroll
@@ -355,10 +371,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    float2 dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.y*dsB.y;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l].x*dsB.x*C.x[l];
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l].y*dsB.y;
                 }
             }
         }
@@ -495,13 +509,22 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(AMD_WMMA_256B_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float dA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                dA[n][l] = x_df[i*sram_stride + k0/4];
+            }
         }
 
 #pragma unroll
@@ -519,8 +542,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * x_df[i*sram_stride + k0/4] * dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * dA[n][l] * dB;
                 }
             }
         }
@@ -693,6 +715,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+#if defined(AMD_WMMA_256B_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
@@ -1029,13 +1054,33 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
+    float dA[ntx][tile_C::ne];
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+        for (int l = 0; l < tile_C::ne; ++l) {
+            const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+            dA[n][l] = x_df[i*sram_stride];
+        }
+    }
+
+#if defined(AMD_WMMA_256B_AVAILABLE)
+#pragma unroll 1
+#endif
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float dAsc[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
+                dAsc[n][l] = float(sc[k01/4]) * dA[n][l];
+            }
         }
 
 #pragma unroll
@@ -1053,9 +1098,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += float(C.x[l]) * dAsc[n][l] * dB;
                 }
             }
         }

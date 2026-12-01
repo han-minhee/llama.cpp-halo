@@ -123,7 +123,8 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
     MMVQ_PARAMETERS_ORIN,
-    MMVQ_PARAMETERS_HALO
+    MMVQ_PARAMETERS_HALO,
+    MMVQ_PARAMETERS_RDNA3_5
 };
 
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
@@ -131,11 +132,13 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_HALO;
 #elif defined(RDNA4)
     return MMVQ_PARAMETERS_RDNA4;
+#elif defined(RDNA3_5)
+    return MMVQ_PARAMETERS_RDNA3_5;
 #elif defined(RDNA3_0)
     return MMVQ_PARAMETERS_RDNA3_0;
 #elif defined(RDNA1)
     return MMVQ_PARAMETERS_RDNA1;
-#elif defined(RDNA2) || defined(RDNA3_5) || defined(RDNA4_M)
+#elif defined(RDNA2) || defined(RDNA4_M)
     return MMVQ_PARAMETERS_RDNA2;
 #elif defined(GCN) || defined(CDNA)
     return MMVQ_PARAMETERS_GCN;
@@ -159,13 +162,16 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     if (GGML_CUDA_CC_IS_RDNA4(cc)) {
         return MMVQ_PARAMETERS_RDNA4;
     }
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        return MMVQ_PARAMETERS_RDNA3_5;
+    }
     if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
         return MMVQ_PARAMETERS_RDNA3_0;
     }
     if (GGML_CUDA_CC_IS_RDNA1(cc)) {
         return MMVQ_PARAMETERS_RDNA1;
     }
-    if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+    if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
         return MMVQ_PARAMETERS_RDNA2;
     }
     if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
@@ -558,6 +564,28 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 return 1;
         }
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+        if (ncols_dst == 1 && halve_iters) {
+            switch (type) {
+                case GGML_TYPE_Q6_K:
+                    return 4;
+                case GGML_TYPE_Q4_0:
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_Q2_K:
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:
+                case GGML_TYPE_IQ4_NL:
+                case GGML_TYPE_IQ4_XS:
+                    return 2;
+                default:
+                    return 1;
+            }
+        }
+        return 1;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA4) {
         // nwarps=8 benefits types with simple vec_dot on RDNA4 (ncols_dst=1).
         // Types with complex vec_dot (Q3_K, IQ2_*, IQ3_*) regress due to register
@@ -697,6 +725,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
         table_id = MMVQ_PARAMETERS_RDNA2;
     }
 #endif
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+        return 1;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -1357,13 +1388,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
-        if (table_id != MMVQ_PARAMETERS_GB10) {
+        if (table_id != MMVQ_PARAMETERS_GB10 && table_id != MMVQ_PARAMETERS_RDNA3_5) {
             return false;
         }
 
         // Expert rows are gathered per token, so a wider block adds reduction work without reuse.
         if (has_ids) {
             return false;
+        }
+
+        if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+            return ncols_x >= 3584;
         }
 
         const int blocks_per_iter = calc_nwarps(type, 1, table_id) * blocks_per_iter_1warp;
@@ -1519,12 +1554,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
             using one_column = std::integral_constant<int, 1>;
             using no_split = std::integral_constant<int, 0>;
             constexpr bool promoted =
-                calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) !=
-                calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, false);
+                (calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10,    false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10,    false, false)) ||
+                (calc_nwarps(type, 1, MMVQ_PARAMETERS_RDNA3_5, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_RDNA3_5, false, false));
 
             if (should_use_small_k(1)) {
                 launch(one_column{}, std::true_type{}, std::false_type{}, no_split{}, no_split{});
-            } else if (should_halve_iters()) {
+            } else if (should_halve_iters() && calc_nwarps(type, 1, table_id, false, true) != calc_nwarps(type, 1, table_id, false, false)) {
                 launch(one_column{}, std::false_type{}, std::bool_constant<promoted>{}, no_split{}, no_split{});
             } else {
                 launch_dense(one_column{});

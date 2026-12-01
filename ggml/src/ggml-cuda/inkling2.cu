@@ -255,16 +255,38 @@ static __global__ void depth_mix_f32(
     }
     p_cur *= inv*sc;
 
-    for (int i = tid; i < n; i += block_size) {
-        float o = 0.0f;
+    if (n % 4 == 0 && ((uintptr_t) xc & 15) == 0 && ((uintptr_t) st & 15) == 0 && (stack_s1 & 3) == 0) {
+        for (int i = 4*tid; i < n; i += 4*block_size) {
+            float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-        for (int r = 0; r < MAX; ++r) {
-            if (r < B) {
-                o += acc[r]*st[r*stack_s1 + i];
+            for (int r = 0; r < MAX; ++r) {
+                if (r < B) {
+                    const float4 s4 = *(const float4 *) (st + r*stack_s1 + i);
+                    o.x += acc[r]*s4.x;
+                    o.y += acc[r]*s4.y;
+                    o.z += acc[r]*s4.z;
+                    o.w += acc[r]*s4.w;
+                }
             }
+            const float4 x4 = *(const float4 *) (xc + i);
+            const int64_t base = ((int64_t) t*n + i)*Q + q;
+            dst[base + 0*Q] = o.x + p_cur*x4.x;
+            dst[base + 1*Q] = o.y + p_cur*x4.y;
+            dst[base + 2*Q] = o.z + p_cur*x4.z;
+            dst[base + 3*Q] = o.w + p_cur*x4.w;
         }
-        o += p_cur*xc[i];
-        dst[((int64_t) t*n + i)*Q + q] = o;
+    } else {
+        for (int i = tid; i < n; i += block_size) {
+            float o = 0.0f;
+#pragma unroll
+            for (int r = 0; r < MAX; ++r) {
+                if (r < B) {
+                    o += acc[r]*st[r*stack_s1 + i];
+                }
+            }
+            o += p_cur*xc[i];
+            dst[((int64_t) t*n + i)*Q + q] = o;
+        }
     }
 }
 
@@ -310,13 +332,26 @@ static __global__ void loop_ctrl_down_f32(
 
     float2 ss = make_float2(0.0f, 0.0f);
     float2 dd = make_float2(0.0f, 0.0f);
-    for (int i = tid; i < n; i += block_size) {
-        const float c = xc[i];
-        const float m = xm[i];
-        ss.x += c*c;
-        ss.y += m*m;
-        dd.x += wr[i]*c;
-        dd.y += wr[n + i]*m;
+    if (n % 4 == 0 && ((uintptr_t) xc & 15) == 0 && ((uintptr_t) xm & 15) == 0 && ((uintptr_t) wr & 15) == 0) {
+        for (int i = 4*tid; i < n; i += 4*block_size) {
+            const float4 c  = *(const float4 *) (xc + i);
+            const float4 m  = *(const float4 *) (xm + i);
+            const float4 w0 = *(const float4 *) (wr + i);
+            const float4 w1 = *(const float4 *) (wr + n + i);
+            ss.x += c.x*c.x + c.y*c.y + c.z*c.z + c.w*c.w;
+            ss.y += m.x*m.x + m.y*m.y + m.z*m.z + m.w*m.w;
+            dd.x += w0.x*c.x + w0.y*c.y + w0.z*c.z + w0.w*c.w;
+            dd.y += w1.x*m.x + w1.y*m.y + w1.z*m.z + w1.w*m.w;
+        }
+    } else {
+        for (int i = tid; i < n; i += block_size) {
+            const float c = xc[i];
+            const float m = xm[i];
+            ss.x += c*c;
+            ss.y += m*m;
+            dd.x += wr[i]*c;
+            dd.y += wr[n + i]*m;
+        }
     }
 
     __shared__ float2 s_ss[32];

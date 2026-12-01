@@ -378,6 +378,10 @@ static bool amd_wmma_available(const int cc) {
     return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
+static bool amd_wmma_256b_available(const int cc) {
+    return GGML_CUDA_CC_IS_RDNA3(cc);
+}
+
 static bool volta_mma_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_VOLTA;
 }

@@ -730,7 +730,8 @@ static __global__ void mul_mat_q_few(
 // A second group of 16 columns spills registers with ROCm 7.2.
 
 static constexpr __host__ __device__ bool mmq_few_wmma_supported(const ggml_type type) {
-    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q3_K ||
+           type == GGML_TYPE_Q4_K   || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
 }
 
 // the reduction over the warps
@@ -985,10 +986,65 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_iq4_nl(const char * 
     }
 }
 
+template <bool half>
+static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q3_K(const char * x, const int4 * y, float (&sum)[8]) {
+    const block_q3_K * bx = (const block_q3_K *) x;
+    const float d = __half2float(bx->d);
+
+    int hm[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        hm[i] = ~get_int_b2(bx->hmask, i);
+    }
+    int sc[4];
+#pragma unroll
+    for (int ksc = 0; ksc < 4; ++ksc) {
+        sc[ksc] = unpack_scales_q3_K(bx->scales, ksc);
+    }
+
+    float sum_d[8] = {0.0f};
+    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        int qs[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            qs[i] = get_int_b2(bx->qs + 32*n, i);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int s = 4*n + j;
+            int b[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                b[i] = __vsub4((qs[i] >> (2*j)) & 0x03030303, ((hm[i] >> s) & 0x01010101) << 2);
+            }
+            const int sc_lo = (int8_t) (sc[s/2] >> (16*(s % 2) + 0));
+            const int sc_hi = (int8_t) (sc[s/2] >> (16*(s % 2) + 8));
+
+            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
+            mmq_few_tile_c C_lo;
+            mmq_few_tile_c C_hi;
+            mmq_few_wmma(C_lo, yf.qs[0], b + i0 + 0);
+            mmq_few_wmma(C_hi, yf.qs[1], b + i0 + 4);
+#pragma unroll
+            for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+            }
+        }
+    }
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        sum[v] += d*sum_d[v];
+    }
+}
+
 template <ggml_type type, bool half>
 static __device__ __forceinline__ void mmq_few_wmma_vec_dot(const char * x, const int4 * y, float (&sum)[8]) {
     if constexpr (type == GGML_TYPE_IQ4_NL) {
         mmq_few_wmma_vec_dot_iq4_nl<half>(x, y, sum);
+    } else if constexpr (type == GGML_TYPE_Q3_K) {
+        mmq_few_wmma_vec_dot_q3_K<half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
         mmq_few_wmma_vec_dot_q45_K<type, half>(x, y, sum);
     } else if constexpr (type == GGML_TYPE_Q6_K) {
@@ -1211,8 +1267,9 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
     }
 #endif
     switch (type) { // tuned on the Radeon 8060S (gfx1151)
+        case GGML_TYPE_Q3_K:   return make_int2(5, 16);
         case GGML_TYPE_Q4_K:   return make_int2(3, 16);
-        case GGML_TYPE_Q5_K:   return make_int2(3,  8);
+        case GGML_TYPE_Q5_K:   return make_int2(3, 16);
         case GGML_TYPE_Q6_K:   return make_int2(6, 16);
         case GGML_TYPE_IQ4_NL: return make_int2(7, 16);
         default:               return make_int2(0,  0);
@@ -1237,6 +1294,9 @@ static void ggml_cuda_mul_mat_q_few_wmma(ggml_backend_cuda_context & ctx, const 
         ne11, ne12, ne13, stream);
 
     switch (src0->type) {
+        case GGML_TYPE_Q3_K:
+            launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q3_K>(src0, src1, dst, src1_q.get(), stream);
+            break;
         case GGML_TYPE_Q4_K:
             launch_mul_mat_q_few_wmma_switch_ncols<GGML_TYPE_Q4_K>(src0, src1, dst, src1_q.get(), stream);
             break;

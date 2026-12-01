@@ -512,7 +512,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
                 case GGML_TYPE_Q2_K:
                     return ne11 <= 128;
                 case GGML_TYPE_Q6_K:
-                    return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
+                    return GGML_CUDA_CC_IS_RDNA3_5(cc) || ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                 case GGML_TYPE_IQ2_XS:
                 case GGML_TYPE_IQ2_S:
                     return GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || ne11 <= 128;
@@ -552,6 +552,11 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
     const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1);
     if (J_best == 0) {
+        return false;
+    }
+    // On RDNA 3.5, fusion disables Stream-K and hits VGPR=256 / occ=1 for large J tiles (dense prefill);
+    // keep fusion enabled for small J tiles (e.g. MoE J <= 32) where saving activation reads and unary launch wins.
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && J_best > 32) {
         return false;
     }
     const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I / 2;
