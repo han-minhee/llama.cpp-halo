@@ -299,6 +299,12 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_ATTENTION_TEMPERATURE_SCALE,       hparams.f_attn_temp_scale);
     add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,          hparams.n_embd_head_k_mla_impl);
     add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,        hparams.n_embd_head_v_mla_impl);
+    if (model->arch == LLM_ARCH_ERNIE5_5) {
+        add_kv(LLM_KV_ATTENTION_KEY_LENGTH,          hparams.n_lora_kv + hparams.n_rot_full);
+        add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,      hparams.ernie_mla_qk_nope + hparams.n_rot_full);
+        add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,    hparams.ernie_mla_v);
+        add_kv(LLM_KV_LOGIT_MULTIMAX, std::vector<float>(hparams.ernie_multimax.begin(), hparams.ernie_multimax.end()));
+    }
     add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,          hparams.n_embd_head_k_swa);
     add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,        hparams.n_embd_head_v_swa);
     add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA_SWA,      hparams.n_embd_head_k_mla_swa);

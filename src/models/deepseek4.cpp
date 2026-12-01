@@ -900,8 +900,8 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
     const auto & layer = model.layers[il];
     llm_graph_input_dsv4_raw * inp_attn = inp_dsv4 ? inp_dsv4->get_raw() : nullptr;
 
-    const int64_t n_embd_head      = hparams.n_embd_head_k();
-    const int64_t n_embd_head_rope = hparams.n_rot();
+    const int64_t n_embd_head      = hparams.n_embd_head_k(il);
+    const int64_t n_embd_head_rope = hparams.n_rot(il);
     const int64_t n_embd_head_nope = n_embd_head - n_embd_head_rope;
     const int64_t n_groups         = hparams.dsv4_o_group_count;
     const int64_t n_heads_group    = n_head / n_groups;
@@ -909,7 +909,7 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
     const int64_t o_group_dim      = n_heads_group*n_embd_head;
     const int64_t nt               = cur->ne[1];
 
-    GGML_ASSERT(n_embd_head == n_embd_head_v);
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
     GGML_ASSERT(n_head % n_groups == 0);
 
     const bool use_compress_rope = hparams.dsv4_compress_ratios[il] != 0;

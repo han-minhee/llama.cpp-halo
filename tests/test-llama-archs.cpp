@@ -427,7 +427,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_kv_per_layer);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(1) : n_head_kv);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,
+                (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_ERNIE5_5) ? uint32_t(1) : n_head_kv);
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
@@ -703,6 +704,31 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,                      10.0f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,                  1.0f);
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,                   true);
+    }
+
+    if (arch == LLM_ARCH_ERNIE5_5) {
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,                 uint32_t(576));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,               uint32_t(512));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,             n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA,           n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,                 uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,             uint32_t(192));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,           uint32_t(128));
+        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,         uint32_t(1));
+        ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,           uint32_t(32));
+        std::vector<uint32_t> compress_ratios(n_layer, 0);
+        for (uint32_t il = 1; il < n_layer; il += 2) {
+            compress_ratios[il] = 128;
+        }
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,            compress_ratios);
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,    160000.0f);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,               uint32_t(4));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,             1.0e-6f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,                 true);
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,                 1.0f);
+        ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,          0.1f);
+        ms.add_kv(LLM_KV_LOGIT_MULTIMAX, std::vector<float>{-8, 8, -16, 16, 0.1f, 0.1f, 0.01f, 0.01f});
     }
 
     if (arch == LLM_ARCH_DEEPSEEK41) {
@@ -1197,6 +1223,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_ERNIE5_5:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:

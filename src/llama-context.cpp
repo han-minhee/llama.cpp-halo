@@ -4543,6 +4543,14 @@ llama_context * llama_init_from_model(
         }
     }
 
+    if (model->arch == LLM_ARCH_ERNIE5_5 && ggml_is_quantized(params.type_k) &&
+        std::any_of(model->hparams.dsv4_compress_ratios.begin(),
+                    model->hparams.dsv4_compress_ratios.begin() + model->hparams.n_layer_all,
+                    [](uint32_t ratio) { return ratio == 0; })) {
+        LLAMA_LOG_ERROR("%s: ERNIE 5.5 MLA layers require an unquantized K cache such as f16\n", __func__);
+        return nullptr;
+    }
+
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         const uint32_t blck_size = ggml_blck_size(params.type_k);
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {

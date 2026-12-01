@@ -1405,9 +1405,11 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressor state\n", __func__);
 
+    const uint32_t hca_state_embd = model.arch == LLM_ARCH_ERNIE5_5 ?
+        model.hparams.n_embd_head_k_swa : model.hparams.n_embd_head_k();
     hca_state = std::make_unique<llama_dsv4_comp_state>(
             model, no_alloc, offload, unified_compressed, n_seq_max, ratio_hca, ratio_hca,
-            model.hparams.n_embd_head_k(), n_rs_seq, "hca", filter_hca_state);
+            hca_state_embd, n_rs_seq, "hca", filter_hca_state);
 
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer compressor state\n", __func__);
 
