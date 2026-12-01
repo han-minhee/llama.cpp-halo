@@ -81,6 +81,33 @@ endif()
 
 add_compile_definitions(GGML_USE_HIP)
 
+option(GGML_HIP_HALO_MMVQ_STUDY "Build optional gfx1151 MMVQ variants" OFF)
+if (GGML_HIP_HALO_MMVQ_STUDY)
+    if (CXX_IS_HIPCC OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
+        message(FATAL_ERROR "GGML_HIP_HALO_MMVQ_STUDY requires a native gfx1151 HIP build")
+    endif()
+    set_property(SOURCE ../ggml-cuda/mmvq.cu ../ggml-cuda/ggml-cuda.cu APPEND PROPERTY
+        COMPILE_DEFINITIONS GGML_HIP_HALO_MMVQ_STUDY)
+endif()
+
+set(GGML_HIP_HALO_MMVQ "upstream" CACHE STRING "gfx1151 MMVQ tuning experiment (waves x rows)")
+set_property(CACHE GGML_HIP_HALO_MMVQ PROPERTY STRINGS upstream 2x1 2x2 4x1 4x2)
+if (NOT GGML_HIP_HALO_MMVQ STREQUAL "upstream")
+    if (GGML_HIP_HALO_MMVQ_STUDY)
+        message(FATAL_ERROR "Select either GGML_HIP_HALO_MMVQ or GGML_HIP_HALO_MMVQ_STUDY")
+    endif()
+    if (NOT GGML_HIP_HALO_MMVQ MATCHES "^([24])x([12])$")
+        message(FATAL_ERROR "GGML_HIP_HALO_MMVQ must be upstream, 2x1, 2x2, 4x1, or 4x2")
+    endif()
+    set(halo_mmvq_waves ${CMAKE_MATCH_1})
+    set(halo_mmvq_rows ${CMAKE_MATCH_2})
+    if (CXX_IS_HIPCC OR NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
+        message(FATAL_ERROR "GGML_HIP_HALO_MMVQ requires a native gfx1151 HIP build")
+    endif()
+    set_property(SOURCE ../ggml-cuda/mmvq.cu APPEND PROPERTY COMPILE_DEFINITIONS
+        GGML_HIP_HALO_MMVQ_WAVES=${halo_mmvq_waves} GGML_HIP_HALO_MMVQ_ROWS=${halo_mmvq_rows})
+endif()
+
 if (GGML_CUDA_FORCE_MMQ)
     add_compile_definitions(GGML_CUDA_FORCE_MMQ)
 endif()

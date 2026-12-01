@@ -5,6 +5,8 @@
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
+#include <cstdlib>
+#include <string_view>
 #include <type_traits>
 
 // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
@@ -1191,6 +1193,23 @@ static int2 mmq_few_wmma_ncols_range(const ggml_type type, const int cc) {
             default:               return make_int2(0,  0);
         }
     }
+#ifdef GGML_USE_HIP
+    if (cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && mmq_few_wmma_supported(type)) {
+        static const int halo_min = [] {
+            const char * env = std::getenv("GGML_HIP_HALO_MMQ_FEW_MIN");
+            const std::string_view value = env ? env : "";
+            if (value == "off") { return 0; }
+            if (value == "2")   { return 2; }
+            if (value == "4")   { return 4; }
+            if (value == "8")   { return 8; }
+            if (value == "16")  { return 16; }
+            return -1;
+        }();
+        if (halo_min >= 0) {
+            return make_int2(halo_min, halo_min == 0 ? 0 : 16);
+        }
+    }
+#endif
     switch (type) { // tuned on the Radeon 8060S (gfx1151)
         case GGML_TYPE_Q4_K:   return make_int2(3, 16);
         case GGML_TYPE_Q5_K:   return make_int2(3,  8);

@@ -2,7 +2,9 @@
 #include "mma.cuh"
 
 #include <climits>
+#include <cstdlib>
 #include <mutex>
+#include <string_view>
 
 namespace ggml_cuda_gated_delta_net_mma {
 constexpr int D = 128;
@@ -443,7 +445,16 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
-        if (a.n_tokens < 2048) {
+        static const int halo_min = [] {
+            const char * env = std::getenv("GGML_HIP_HALO_GDN_MIN_TOKENS");
+            const std::string_view value = env ? env : "";
+            if (value == "256")  { return 256; }
+            if (value == "512")  { return 512; }
+            if (value == "1024") { return 1024; }
+            return 2048;
+        }();
+        const int min_tokens = info.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 ? halo_min : 2048;
+        if (a.n_tokens < min_tokens) {
             return gdn_path::ar;
         }
         return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
