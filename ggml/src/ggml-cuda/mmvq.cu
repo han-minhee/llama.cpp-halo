@@ -1250,7 +1250,7 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
 
-template <ggml_type type>
+template <ggml_type type, int rows_per_block = 2>
 static void mul_mat_vec_q_moe_launch(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
@@ -1259,7 +1259,6 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1380,6 +1379,25 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+        if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_NL) {
+            // Keep every row in the wider wave tile in bounds, including the last tile.
+            if (cc == HALO_GFX1151 && nrows_x % 4 == 0) {
+                static const bool wider_rows = [] {
+                    const char * value = std::getenv("GGML_HIP_HALO_MMVQ_MOE_ROWS");
+                    return value && strcmp(value, "4") == 0;
+                }();
+                if (wider_rows) {
+                    mul_mat_vec_q_moe_launch<type, 4>(
+                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
+                        stride_row_x, stride_col_y, stride_col_dst,
+                        stride_channel_x, stride_channel_y, stride_channel_dst,
+                        ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+                    return;
+                }
+            }
+        }
+#endif
         mul_mat_vec_q_moe_launch<type>(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
