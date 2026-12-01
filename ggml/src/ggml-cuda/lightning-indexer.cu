@@ -4,6 +4,8 @@
 #include "convert.cuh"
 #include "mma.cuh"
 
+#include <cstring>
+
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
 
@@ -16,7 +18,8 @@
 #endif
 
 
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K,
+          bool FUSE_HEADS = false>
 static __global__ void lightning_indexer_kernel_mma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -36,10 +39,12 @@ static __global__ void lightning_indexer_kernel_mma(
     constexpr int N_HEAD_CHUNKS = N_HEAD / HEAD_CHUNK;
     constexpr int N_KV_TILES    = K_VECS_PER_BLOCK / MMA_DIM;
     constexpr int N_EMBD_TILES  = N_EMBD / MMA_DIM;
+    constexpr bool FUSED_REDUCTION = FUSE_HEADS && WAVE_SIZE == 32;
 
     static_assert(N_HEAD           % MMA_DIM == 0, "N_HEAD must be a multiple of 16");
     static_assert(N_EMBD           % MMA_DIM == 0, "N_EMBD must be a multiple of 16");
     static_assert(K_VECS_PER_BLOCK % MMA_DIM == 0, "K_VECS_PER_BLOCK must be a multiple of 16");
+    static_assert(!FUSED_REDUCTION || N_KV_TILES <= WARPS_PER_BLOCK, "each wave owns at most one output tile");
 
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     using tile_qk = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM, float, ggml_cuda_mma::DATA_LAYOUT_J_MAJOR>;
@@ -61,14 +66,17 @@ static __global__ void lightning_indexer_kernel_mma(
     __shared__ float w_shared[N_HEAD];
     __shared__ half  q_shared[2][HEAD_CHUNK][N_EMBD_PADDED];
     __shared__ half  k_shared[K_VECS_PER_BLOCK][N_EMBD_PADDED];
-    __shared__ float qk_chunk[HEAD_CHUNK][K_VECS_PADDED];
-    __shared__ float score_shared[K_VECS_PER_BLOCK];
+    __shared__ float qk_chunk[FUSED_REDUCTION ? 1 : HEAD_CHUNK][FUSED_REDUCTION ? 1 : K_VECS_PADDED];
+    __shared__ float score_shared[FUSED_REDUCTION ? 1 : K_VECS_PER_BLOCK];
+    float score_wave = 0.0f;
 
     for (int i = tid; i < N_HEAD; i += THREADS_PER_BLOCK) {
         w_shared[i] = w_base[i];
     }
-    for (int i = tid; i < K_VECS_PER_BLOCK; i += THREADS_PER_BLOCK) {
-        score_shared[i] = 0.0f;
+    if constexpr (!FUSED_REDUCTION) {
+        for (int i = tid; i < K_VECS_PER_BLOCK; i += THREADS_PER_BLOCK) {
+            score_shared[i] = 0.0f;
+        }
     }
 
     constexpr int N_K_VEC = K_VECS_PER_BLOCK * (N_EMBD / 4);
@@ -139,15 +147,28 @@ static __global__ void lightning_indexer_kernel_mma(
                 ggml_cuda_mma::load_generic(Bk, (const half2 *) &k_shared[kt*MMA_DIM][et*MMA_DIM], N_EMBD_PADDED/2);
                 ggml_cuda_mma::mma(Dqk, Aq, Bk);
             }
+            if constexpr (FUSED_REDUCTION) {
+                float partial = 0.0f;
 #pragma unroll
-            for (int l = 0; l < Dqk.ne; ++l) {
-                const int head_local = Dqk.get_i(l);
-                const int kv_local   = kt*MMA_DIM + Dqk.get_j(l);
-                qk_chunk[head_local][kv_local] = Dqk.x[l];
+                for (int l = 0; l < Dqk.ne; ++l) {
+                    const float qk = Dqk.x[l];
+                    partial += (qk > 0.0f ? qk : 0.0f) * w_shared[hc*HEAD_CHUNK + Dqk.get_i(l)];
+                }
+                // The two half waves hold the two sets of heads for the same keys.
+                score_wave += partial + ggml_cuda_shfl_xor(partial, MMA_DIM);
+            } else {
+#pragma unroll
+                for (int l = 0; l < Dqk.ne; ++l) {
+                    const int head_local = Dqk.get_i(l);
+                    const int kv_local   = kt*MMA_DIM + Dqk.get_j(l);
+                    qk_chunk[head_local][kv_local] = Dqk.x[l];
+                }
             }
         }
 
-        __syncthreads();
+        if constexpr (!FUSED_REDUCTION) {
+            __syncthreads();
+        }
 
         if (has_next) {
 #pragma unroll
@@ -159,25 +180,34 @@ static __global__ void lightning_indexer_kernel_mma(
             }
         }
 
-        for (int kv = tid; kv < K_VECS_PER_BLOCK; kv += THREADS_PER_BLOCK) {
-            float s = 0.0f;
+        if constexpr (!FUSED_REDUCTION) {
+            for (int kv = tid; kv < K_VECS_PER_BLOCK; kv += THREADS_PER_BLOCK) {
+                float s = 0.0f;
 #pragma unroll
-            for (int h = 0; h < HEAD_CHUNK; ++h) {
-                const float qk = qk_chunk[h][kv];
-                s += (qk > 0.0f ? qk : 0.0f) * w_shared[hc*HEAD_CHUNK + h];
+                for (int h = 0; h < HEAD_CHUNK; ++h) {
+                    const float qk = qk_chunk[h][kv];
+                    s += (qk > 0.0f ? qk : 0.0f) * w_shared[hc*HEAD_CHUNK + h];
+                }
+                score_shared[kv] += s;
             }
-            score_shared[kv] += s;
         }
 
         __syncthreads();
     }
 
-    for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
-        const int i_kv = start_kv + i_kv_local;
-        if (i_kv < n_kv) {
-            const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
-            float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
+    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+    float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+    if constexpr (FUSED_REDUCTION) {
+        const int i_kv = start_kv + i_warp*MMA_DIM + tile_qk::get_j(0);
+        if (i_warp < N_KV_TILES && i_lane < MMA_DIM && i_kv < n_kv) {
+            dst_base[i_kv] = score_wave + __half2float(m_base[i_kv]);
+        }
+    } else {
+        for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
+            const int i_kv = start_kv + i_kv_local;
+            if (i_kv < n_kv) {
+                dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
+            }
         }
     }
 }
@@ -551,6 +581,24 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc     = ggml_cuda_info().devices[device].cc;
 
     if (n_embd == 128 && n_head == 64) {
+#if defined(GGML_USE_HIP)
+        static const bool halo_lid_fused_heads = [] {
+            const char * value = std::getenv("GGML_HIP_HALO_LID_FUSED_HEADS");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (halo_lid_fused_heads && cc == GGML_CUDA_CC_RDNA3_5 + 1 &&
+                k->type == GGML_TYPE_F16 && n_batch <= 4 && n_kv >= 2048) {
+            constexpr int K_VECS_PER_BLOCK = 32;
+            constexpr int WARPS_PER_BLOCK = 4;
+            const dim3 block(32, WARPS_PER_BLOCK);
+            const dim3 grid((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK, n_batch, n_stream);
+            lightning_indexer_kernel_mma<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 64, GGML_TYPE_F16, true>
+                <<<grid, block, 0, ctx.stream()>>>(
+                    q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv, nb1, nb2, nb3,
+                    nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+            return;
+        }
+#endif
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;

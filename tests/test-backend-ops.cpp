@@ -15567,6 +15567,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
         }
     }
+    test_cases.emplace_back(new test_lightning_indexer(128, 64, 8193, 1, 1, 1, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_lightning_indexer(128, 64, 32768, 4, 1, 1, GGML_TYPE_F16));
 
     return test_cases;
 }
