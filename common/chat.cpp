@@ -2,6 +2,7 @@
 
 #include "chat-auto-parser-helpers.h"
 #include "chat-auto-parser.h"
+#include "chat-ernie.h"
 #include "chat-peg-parser.h"
 #include "chat-tts-norm.h"
 #include "common.h"
@@ -1007,6 +1008,14 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         if (str) {
             template_tool_use_src = str;
             has_explicit_template = true;
+        }
+        if (!has_explicit_template) {
+            char architecture[32];
+            if (llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+                std::string(architecture) == "ernie5_5") {
+                default_template_src = ERNIE55_CHAT_TEMPLATE;
+                has_explicit_template = true;
+            }
         }
     } else {
         default_template_src = chat_template_override;

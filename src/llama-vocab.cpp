@@ -3088,6 +3088,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 if (false
                         || t.first == "<|eot_id|>"
                         || t.first == "<|im_end|>"
+                        || (pre_type == LLAMA_VOCAB_PRE_TYPE_ERNIE5 && t.first == "<|ernie:im_end|>")
                         || t.first == "<|end|>"
                         || t.first == "<end_of_turn>"
                         || t.first == "<|endoftext|>"
@@ -3310,6 +3311,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                     || t.first == "<｜end▁of▁sentence｜>" // deepseek-ocr
                     || t.first == "[e~[" // minimax-m2/m3
                     || t.first == "<|ifm|im_end|>" // k2-horizon
+                    || (pre_type == LLAMA_VOCAB_PRE_TYPE_ERNIE5 &&
+                        (t.first == "<|ernie:im_end|>" || t.first == "<|ERNIE_MASK|>"))
                ) {
                 special_eog_ids.insert(t.second);
                 if ((attr & LLAMA_TOKEN_ATTR_CONTROL) == 0) {

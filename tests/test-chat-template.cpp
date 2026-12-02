@@ -15,6 +15,7 @@
 #include "llama.h"
 #include "common.h"
 #include "chat.h"
+#include "chat-ernie.h"
 #include "jinja/runtime.h"
 #include "jinja/parser.h"
 #include "jinja/lexer.h"
@@ -349,7 +350,31 @@ static common_chat_msg simple_msg(const std::string & role, const std::string & 
     return msg;
 }
 
+static void test_ernie55_template() {
+    auto tmpls = common_chat_templates_init(nullptr, ERNIE55_CHAT_TEMPLATE,
+                                           "<|ERNIE_MASK|>", "<|ernie:im_end|>");
+    common_chat_templates_inputs inputs;
+    inputs.messages = {simple_msg("system", "Be concise."), simple_msg("user", "Say kiwi."),
+                       simple_msg("assistant", "kiwi"), simple_msg("user", "Say it again.")};
+    inputs.enable_thinking = false;
+    const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    assert(prompt ==
+           "<|ERNIE_MASK|><|ernie:im_start|>system\n"
+           "<ernie:system_setting>\nBe concise.\n</ernie:system_setting>\n"
+           "<ernie:global_setting>\n</ernie:global_setting><|ernie:im_end|>\n"
+           "<|ernie:im_start|>user\nSay kiwi.<|ernie:im_end|>\n"
+           "<|ernie:im_start|>assistant\n<ernie:think></ernie:think>kiwi<|ernie:im_end|>\n"
+           "<|ernie:im_start|>user\nSay it again.<|ernie:im_end|>\n"
+           "<|ernie:im_start|>assistant\n<ernie:think></ernie:think>");
+    inputs.enable_thinking = true;
+    inputs.chat_template_kwargs["reasoning_effort"] = "\"low\"";
+    const auto thinking = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    assert(thinking.find("\nreasoning_effort=low\n") != std::string::npos);
+    assert(string_ends_with(thinking, "<|ernie:im_start|>assistant\n<ernie:think>"));
+}
+
 int main_automated_tests(void) {
+    test_ernie55_template();
     // jinja::enable_debug(true);
 
     std::vector<llama_chat_message> conversation {
