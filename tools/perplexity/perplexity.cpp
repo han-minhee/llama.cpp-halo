@@ -507,11 +507,6 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
     common_batch batch(ctx);
 
-    std::vector<float> logits;
-    if (num_batches > 1) {
-        logits.reserve(size_t(n_ctx) * n_vocab);
-    }
-
     LOG_INF("%s: calculating perplexity over %d chunks, n_ctx=%d, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
 
     std::vector<std::thread> workers(std::thread::hardware_concurrency() - 1);
@@ -522,8 +517,18 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
         logits_stream.write((const char *)&n_chunk, sizeof(n_chunk));
         logits_stream.write((const char *)tokens.data(), n_chunk*n_ctx*sizeof(tokens[0]));
         const int nv = 2*((n_vocab + 1)/2) + 4;
-        log_probs.resize(size_t(n_ctx) * nv);
+        log_probs.resize(size_t(std::min(n_ctx, n_batch)) * nv);
     }
+
+    const auto score_logits = [&](const float * logits, int offset, int rows) {
+        const llama_token * tokens_data = tokens.data() + offset;
+        if (logits_stream.is_open()) {
+            process_logits(logits_stream, n_vocab, logits, tokens_data, rows, workers, log_probs, nll, nll2);
+        } else {
+            process_logits(n_vocab, logits, tokens_data, rows, workers, nll, nll2,
+                    logit_history.data() + offset, prob_history.data() + offset);
+        }
+    };
 
     // We get the logits for all the tokens in the context window (params.n_ctx)
     // from llama_decode below.  Now, based on https://huggingface.co/docs/transformers/perplexity,
@@ -554,8 +559,6 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
             const int batch_start = start + j * n_batch;
             const int batch_size  = std::min(end - batch_start, n_batch);
 
-            int n_outputs = 0;
-
             batch.clear();
             for (int seq = 0; seq < n_seq_batch; seq++) {
                 int seq_start = batch_start + seq*n_ctx;
@@ -572,7 +575,6 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
                     const llama_pos pos = j*n_batch + k;
                     const bool need_logits = pos >= first;
                     batch.add(tokens[seq_start + k], pos, seq, need_logits);
-                    n_outputs += need_logits;
                 }
 
                 // restore the original token in case it was set to BOS
@@ -584,9 +586,13 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
                 return {tokens, -1, logit_history, prob_history};
             }
 
-            if (num_batches > 1 && n_outputs > 0) {
-                const auto * batch_logits = llama_get_logits(ctx);
-                logits.insert(logits.end(), batch_logits, batch_logits + size_t(n_outputs) * n_vocab);
+            if (num_batches > 1) {
+                // Multi-batch windows have one sequence. Score before the next decode reuses the logits.
+                const int first_row = std::max(first, j*n_batch);
+                const int last_row = std::min(j*n_batch + batch_size, n_ctx - 1);
+                if (first_row < last_row) {
+                    score_logits(llama_get_logits(ctx), start + first_row, last_row - first_row);
+                }
             }
         }
 
@@ -605,19 +611,8 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
         }
 
         for (int seq = 0; seq < n_seq_batch; seq++) {
-            const float * all_logits = num_batches > 1 ? logits.data() : llama_get_logits_ith(ctx, seq*n_ctx + first);
-
-            llama_token * tokens_data = tokens.data() + start + seq*n_ctx + first;
-            if (!params.logits_file.empty()) {
-                process_logits(logits_stream, n_vocab, all_logits,
-                        tokens_data, n_ctx - 1 - first,
-                        workers, log_probs, nll, nll2);
-            } else {
-                process_logits(n_vocab, all_logits,
-                        tokens_data, n_ctx - 1 - first,
-                        workers, nll, nll2,
-                        logit_history.data() + start + seq*n_ctx + first,
-                        prob_history.data()  + start + seq*n_ctx + first);
+            if (num_batches == 1) {
+                score_logits(llama_get_logits_ith(ctx, seq*n_ctx + first), start + seq*n_ctx + first, n_ctx - 1 - first);
             }
             count += n_ctx - first - 1;
 
@@ -634,7 +629,6 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
             }
         }
 
-        logits.clear();
     }
     LOG("\n");
 
