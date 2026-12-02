@@ -2348,13 +2348,13 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
-    // mmvq and mmq can fold the per-expert weight scale (src[3]) into their epilogue for NVFP4
-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == src0->ne[2] &&
-        ggml_is_contiguous(ggml_get_src_scale(dst, 0));
+    const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
+    const bool per_expert_scale = weight_scale && ggml_nelements(weight_scale) == src0->ne[2] &&
+        ggml_is_contiguous(weight_scale);
+    const bool scale_fold = per_expert_scale && src0->type == GGML_TYPE_NVFP4;
     ggml_cuda_mm_fusion_args_host fusion = {};
     if (scale_fold) {
-        fusion.x_scale   = ggml_get_src_scale(dst, 0);
+        fusion.x_scale   = weight_scale;
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
@@ -2368,7 +2368,21 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             if (ggml_is_quantized(src0->type)) {
                 const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
                 if (ne2 <= mmvq_mmid_max) {
-                    const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+                    bool scale_fold_vec = scale_fold;
+#ifdef GGML_HIP_HALO_MMVQ_STUDY
+                    if (per_expert_scale && src0->type == GGML_TYPE_Q3_K && ne2 == 1 &&
+                            cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151) {
+                        static const bool fold_q3k_scale = [] {
+                            const char * value = std::getenv("GGML_HIP_HALO_Q3_K_EXPERT_SCALE");
+                            return value && strcmp(value, "1") == 0;
+                        }();
+                        if (fold_q3k_scale) {
+                            fusion.x_scale = weight_scale;
+                            scale_fold_vec = true;
+                        }
+                    }
+#endif
+                    const bool fold = scale_fold_vec && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
                     ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst, fold ? &fusion : nullptr);
                     return fold;
                 }
