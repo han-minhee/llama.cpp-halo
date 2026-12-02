@@ -1557,7 +1557,9 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
     for (const auto & it : ctx_map) {
         for (ggml_tensor * t = ggml_get_first_tensor(it.second.get()); t; t = ggml_get_next_tensor(it.second.get(), t)) {
-            if (!ggml_needs_scale(t->type)) {
+            // Row lookups can decode FP8 values without a separate scale tensor.
+            if (!ggml_needs_scale(t->type) ||
+                    (t->type == GGML_TYPE_F8_E4M3 && matmul_weight_bufts.count(ggml_get_name(t)) == 0)) {
                 continue;
             }
             std::string scale_name = ggml_get_name(t);
