@@ -1849,8 +1849,7 @@ bool llama_model_loader::load_all_data(
         tensors.push_back(cur);
     }
 
-    // without mmap, tensors in non-host buffers are staged through a temporary buffer sized like the tensor
-    // load them biggest-first so the largest staging buffer is allocated while the fewest weights are resident
+    // Load staged tensors biggest-first while the fewest weights are resident.
     if (!use_mmap) {
         std::stable_sort(tensors.begin(), tensors.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
             const bool staged_a = a->buffer && !ggml_backend_buffer_is_host(a->buffer);
@@ -1984,14 +1983,22 @@ bool llama_model_loader::load_all_data(
                         buffer_idx %= n_buffers;
                     }
                 } else {
-                    // with direct IO read the aligned range around the tensor and use the data inside it, so no bounce buffer is needed
                     const size_t align          = file->read_alignment();
                     const size_t aligned_offset = weight->offs & ~(align - 1);
                     const size_t pad            = weight->offs - aligned_offset;
                     const size_t read_size      = (pad + n_size + align - 1) & ~(align - 1);
-                    const size_t buf_size       = read_size + align - 1;
+                    size_t chunk_size = read_size;
+                    if (align > 1 && read_size > LLAMA_DIRECT_IO_BUFFER_SIZE && !check_tensors) {
+                        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer));
+                        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                        if (reg && ggml_backend_reg_get_proc_address(reg, "ggml_backend_rpc_add_server")) {
+                            // Reuse one aligned window for RPC uploads of large expert tensors.
+                            chunk_size = std::min(read_size, std::max<size_t>(LLAMA_DIRECT_IO_BUFFER_SIZE, align));
+                        }
+                    }
+                    const size_t buf_size = chunk_size + align - 1;
 
-                    // tensors come biggest-first: shrink the buffer when it gets too large, so peak memory stays close to one tensor
+                    // Shrink the staging buffer when the remaining tensors need less memory.
                     const size_t read_buf_size = read_buf ? ggml_backend_buffer_get_size(read_buf.get()) : 0;
                     if (!read_buf || read_buf_size < buf_size || read_buf_size > 2*buf_size) {
                         // free the old buffer first, so only one is alive
@@ -2003,11 +2010,17 @@ bool llama_model_loader::load_all_data(
                     }
                     uint8_t * read_dst = (uint8_t *) GGML_PAD((uintptr_t) ggml_backend_buffer_get_base(read_buf.get()), align);
                     file->seek(aligned_offset, SEEK_SET);
-                    file->read_raw_unsafe(read_dst, read_size);
-
-                    const uint8_t * data = read_dst + pad;
-                    ggml_backend_tensor_set(cur, data, 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
+                    size_t tensor_offset = 0;
+                    for (size_t read_offset = 0; read_offset < read_size;) {
+                        const size_t bytes = std::min(chunk_size, read_size - read_offset);
+                        const size_t skip = read_offset == 0 ? pad : 0;
+                        const size_t payload = std::min(bytes - skip, n_size - tensor_offset);
+                        file->read_raw_unsafe(read_dst, bytes);
+                        ggml_backend_tensor_set(cur, read_dst + skip, tensor_offset, payload);
+                        read_offset += bytes;
+                        tensor_offset += payload;
+                    }
+                    if (check_tensors && !ggml_validate_row_data(cur->type, read_dst + pad, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
                 }
