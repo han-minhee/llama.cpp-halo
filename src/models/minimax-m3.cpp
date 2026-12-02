@@ -3,6 +3,8 @@
 #include <cmath>
 #include <vector>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 // MiniMax-M3: MiniMax-M2 style GQA (per-head QK-norm, partial rotary) with
 // DeepSeek-V3 leading-dense + routed/shared experts (sigmoid gating, routed scaling),
@@ -168,7 +170,7 @@ public:
     }
 
     ggml_tensor * bias       = nullptr; // F32 [nblk, n_tokens] local-force bias (position blocks)
-    ggml_tensor * pos_mask   = nullptr; // F32 [n_ps, n_tokens] 0/-inf visibility, by position
+    ggml_tensor * pos_mask   = nullptr; // [n_ps, n_tokens] 0/-inf visibility, by position
     ggml_tensor * pos_slot_i = nullptr; // I32 [n_ps, ns]       pos -> cell (get_rows index)
     ggml_tensor * pos_slot_f = nullptr; // F32 [n_ps, ns]       pos -> cell (gatherable values, decode)
     ggml_tensor * cell_blk   = nullptr; // I32 [n_kv, ns]       cell -> position block (batch)
@@ -260,13 +262,23 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
     // hoisted per-graph MSA state (shared by every sparse layer)
     llm_graph_input_msa * msa = nullptr;
     ggml_tensor * msa_kqm = nullptr;
-    ggml_tensor * msa_mf  = nullptr;   // F32 copy of the FA mask for the final mask add
+    ggml_tensor * msa_mf  = nullptr;   // FA mask for the final mask add
+    struct msa_prefill_stream {
+        ggml_tensor * pos_slots;
+        ggml_tensor * pos_mask;
+        ggml_tensor * cell_blocks;
+        ggml_tensor * attn_mask;
+        ggml_tensor * bias;
+    };
+    std::vector<msa_prefill_stream> msa_prefill_inputs;
     int64_t n_kv = 0, n_ps = 0, nblk = 0, ns = 1, n_tps = 0;
     bool msa_decode = false;           // gather (1 token per stream) vs mask
     const int     blk = mm.msa_p.blk;
     const int64_t Hd  = hparams.indexer_n_head;   // one indexer head per GQA group
 
     if (msa_enabled) {
+        const char * compact_masks_env = std::getenv("LLAMA_MINIMAX_COMPACT_MASKS");
+        const bool compact_masks = compact_masks_env && std::strcmp(compact_masks_env, "1") == 0;
         const auto * mctx_msa = static_cast<const llama_kv_cache_msa_context *>(mctx);
 
         msa_kqm = inp_attn->self_attn_mask.raw;
@@ -286,8 +298,10 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
         inp->bias = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nblk, n_tokens);  // stream-grouped tokens
         ggml_set_input(inp->bias);
 
-        inp->pos_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ps, n_tokens);
+        // Zero and negative infinity are exact in both mask types.
+        inp->pos_mask = ggml_new_tensor_2d(ctx0, compact_masks ? GGML_TYPE_F16 : GGML_TYPE_F32, n_ps, n_tokens);
         ggml_set_input(inp->pos_mask);
+        ggml_set_name(inp->pos_mask, "msa_pos_mask");
 
         inp->pos_slot_i = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_ps, ns);
         ggml_set_input(inp->pos_slot_i);
@@ -299,7 +313,20 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
             inp->cell_blk = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_kv, ns);
             ggml_set_input(inp->cell_blk);
 
-            msa_mf = ggml_cast(ctx0, msa_kqm, GGML_TYPE_F32);
+            msa_mf = compact_masks ? msa_kqm : ggml_cast(ctx0, msa_kqm, GGML_TYPE_F32);
+            // Share immutable mask views so the scheduler can copy each view once per backend.
+            msa_prefill_inputs.reserve(ns);
+            for (int64_t st = 0; st < ns; ++st) {
+                msa_prefill_inputs.push_back({
+                    ggml_view_1d(ctx0, inp->pos_slot_i, n_ps, st*inp->pos_slot_i->nb[1]),
+                    ggml_view_3d(ctx0, inp->pos_mask, n_ps, 1, n_tps,
+                        inp->pos_mask->nb[1], inp->pos_mask->nb[1], st*n_tps*inp->pos_mask->nb[1]),
+                    ggml_view_1d(ctx0, inp->cell_blk, n_kv, st*inp->cell_blk->nb[1]),
+                    ggml_view_3d(ctx0, msa_mf, n_kv, n_tps, 1, msa_mf->nb[1], msa_mf->nb[3], st*msa_mf->nb[3]),
+                    ggml_view_3d(ctx0, inp->bias, nblk, 1, n_tps,
+                        inp->bias->nb[1], inp->bias->nb[1], st*n_tps*inp->bias->nb[1]),
+                });
+            }
         }
 
         msa = (llm_graph_input_msa *) res->add_input(std::move(inp));
@@ -457,16 +484,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                                 iq->nb[1], iq->nb[2], st*n_tps*iq->nb[2]);
                         ggml_tensor * ik_s = ggml_view_2d(ctx0, ik_kv, n_idx_dim, n_kv,
                                 ik_kv->nb[2], st*ik_kv->nb[3]);
-                        ggml_tensor * psl_s = ggml_view_1d(ctx0, msa->pos_slot_i, n_ps,
-                                st*msa->pos_slot_i->nb[1]);
-                        ggml_tensor * pm_s = ggml_view_3d(ctx0, msa->pos_mask, n_ps, 1, n_tps,
-                                msa->pos_mask->nb[1], msa->pos_mask->nb[1], st*n_tps*msa->pos_mask->nb[1]);
-                        ggml_tensor * cb_s = ggml_view_1d(ctx0, msa->cell_blk, n_kv,
-                                st*msa->cell_blk->nb[1]);
-                        ggml_tensor * mf_s = ggml_view_3d(ctx0, msa_mf, n_kv, n_tps, 1,
-                                msa_mf->nb[1], msa_mf->nb[3], st*msa_mf->nb[3]);
-                        ggml_tensor * bias_s = ggml_view_3d(ctx0, msa->bias, nblk, 1, n_tps,
-                                msa->bias->nb[1], msa->bias->nb[1], st*n_tps*msa->bias->nb[1]);
+                        const auto & masks = msa_prefill_inputs[st];
                         ggml_tensor * q_s = ggml_view_3d(ctx0, Qcur, D, n_head, n_tps,
                                 Qcur->nb[1], Qcur->nb[2], st*n_tps*Qcur->nb[2]);
                         ggml_tensor * k_s = ggml_view_4d(ctx0, k, D, HKV, n_kv, 1,
@@ -476,25 +494,25 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
                         // block scores: the indexer keys are gathered through the pos -> cell map first
                         // scores are unscaled, only the top-k ordering matters
-                        ggml_tensor * ikp = ggml_get_rows(ctx0, ik_s, psl_s);   // [n_idx_dim, n_ps]
+                        ggml_tensor * ikp = ggml_get_rows(ctx0, ik_s, masks.pos_slots);   // [n_idx_dim, n_ps]
                         ggml_tensor * sc = ggml_mul_mat(ctx0, ikp,
                                 ggml_reshape_2d(ctx0, iq_s, n_idx_dim, Hd*n_tps));
                         // the reference computes the indexer scores in F32: https://github.com/huggingface/transformers/blob/0f53828e83f2212060233d2ea552cc76617b8712/src/transformers/models/minimax_m3_vl/modeling_minimax_m3_vl.py#L562
                         ggml_prec_set_acc(sc, GGML_PREC_F32);
                         sc = ggml_reshape_3d(ctx0, sc, n_ps, Hd, n_tps);
                         // unmapped positions (holes, padding, empty cells) come out -inf
-                        sc = ggml_add_inplace(ctx0, sc, pm_s);
+                        sc = ggml_add_inplace(ctx0, sc, masks.pos_mask);
                         ggml_tensor * bs = ggml_pool_2d(ctx0, sc, GGML_OP_POOL_MAX, blk, 1, blk, 1, 0, 0);
                         cb(bs, "msa_bs", il);
 
                         // bias the scores so locally-forced blocks always rank first
-                        ggml_tensor * bsf = ggml_add(ctx0, bs, bias_s);   // [nblk, Hd, n_tps]
+                        ggml_tensor * bsf = ggml_add(ctx0, bs, masks.bias);   // [nblk, Hd, n_tps]
                         cb(bsf, "msa_bsf", il);
 
                         ggml_tensor * idx = ggml_top_k(ctx0, bsf, K);   // [K, Hd, n_tps] i32
 
                         ggml_tensor * ninf = ggml_cast(ctx0,
-                                ggml_scale_bias(ctx0, bias_s, 0.0f, -1e30f),
+                                ggml_scale_bias(ctx0, masks.bias, 0.0f, -1e30f),
                                 GGML_TYPE_F16);                              // [nblk, 1, n_tps]
                         ninf = ggml_repeat_4d(ctx0, ninf, nblk, Hd, n_tps, 1);
                         ggml_tensor * zero = ggml_scale(ctx0,
@@ -511,10 +529,10 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                         // map, then combine with the causal mask. empty cells are masked by the causal mask.
                         ggml_tensor * bm2 = ggml_cont(ctx0, ggml_transpose(ctx0,
                                 ggml_reshape_2d(ctx0, bm, nblk, n_tps*Hd)));       // [n_tps*Hd, nblk]
-                        ggml_tensor * bmc = ggml_get_rows(ctx0, bm2, cb_s);        // [n_tps*Hd, n_kv] F32
+                        ggml_tensor * bmc = ggml_get_rows(ctx0, bm2, masks.cell_blocks);        // [n_tps*Hd, n_kv] F32
                         ggml_tensor * bmx = ggml_cont(ctx0, ggml_transpose(ctx0, bmc));
                         bmx = ggml_reshape_3d(ctx0, bmx, n_kv, n_tps, Hd);
-                        ggml_tensor * mask4 = ggml_add_inplace(ctx0, bmx, mf_s);
+                        ggml_tensor * mask4 = ggml_add_inplace(ctx0, bmx, masks.attn_mask);
                         mask4 = ggml_cast(ctx0,
                                 ggml_reshape_4d(ctx0, mask4, n_kv, n_tps, 1, Hd), GGML_TYPE_F16);
                         cb(mask4, "msa_mask4", il);

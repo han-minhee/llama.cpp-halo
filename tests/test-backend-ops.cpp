@@ -13107,6 +13107,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (auto op : {ggml_add, ggml_add_inplace}) {
+        test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F32, {512, 1, 16, 1}, {1, 4, 1, 1}, 1, false, false, GGML_TYPE_F16));
+    }
+    test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {512, 1, 16, 1}, {1, 4, 1, 1}, 2, false, false, GGML_TYPE_F16));
+
     for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F16, {33, 5, 2, 1}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32));
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F16, {127, 1, 1, 1}, {1, 5, 2, 1}, 1, false, false, GGML_TYPE_F32));

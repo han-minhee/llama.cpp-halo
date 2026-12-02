@@ -347,7 +347,7 @@ void llama_kv_cache_msa_context::set_input_pos_slot(ggml_tensor * dst, const lla
 
 void llama_kv_cache_msa_context::set_input_pos_mask(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
 
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_pos    = dst->ne[0];
@@ -357,39 +357,27 @@ void llama_kv_cache_msa_context::set_input_pos_mask(ggml_tensor * dst, const lla
     const uint32_t       n_swa    = kv->get_n_swa();
     const llama_swa_type swa_type = kv->get_swa_type();
 
-    float * data = (float *) dst->data;
-
-    std::fill(data, data + n_pos*n_tokens, -INFINITY);
-
-    for (int64_t i = 0; i < n_tokens; ++i) {
-        const llama_seq_id seq_id = ubatch->seq_id[i][0];
-
-        const auto & cells = kv->get_base()->get_cells(seq_id);
-
-        const llama_pos p1 = ubatch->pos[i];
-
-        for (uint32_t j = 0; j < cells.size(); ++j) {
-            if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
-                continue;
+    auto fill = [&](auto * data, auto masked, auto visible) {
+        std::fill(data, data + n_pos*n_tokens, masked);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const auto & cells = kv->get_base()->get_cells(seq_id);
+            const llama_pos p1 = ubatch->pos[i];
+            for (uint32_t j = 0; j < cells.size(); ++j) {
+                if (cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                    continue;
+                }
+                const llama_pos p0 = cells.pos_get(j);
+                if (p0 < 0 || p0 >= n_pos || p0 > p1 || llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                    continue;
+                }
+                data[i*n_pos + p0] = visible;
             }
-
-            const llama_pos p0 = cells.pos_get(j);
-
-            if (p0 < 0 || p0 >= n_pos) {
-                continue;
-            }
-
-            // causal mask
-            if (p0 > p1) {
-                continue;
-            }
-
-            // apply SWA if any
-            if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
-                continue;
-            }
-
-            data[i*n_pos + p0] = 0.0f;
         }
+    };
+    if (dst->type == GGML_TYPE_F16) {
+        fill((ggml_fp16_t *) dst->data, ggml_fp32_to_fp16(-INFINITY), ggml_fp32_to_fp16(0.0f));
+    } else {
+        fill((float *) dst->data, -INFINITY, 0.0f);
     }
 }
