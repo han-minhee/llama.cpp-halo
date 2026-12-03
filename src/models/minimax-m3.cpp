@@ -282,7 +282,7 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
 
     if (msa_enabled) {
         const char * compact_masks_env = std::getenv("LLAMA_MINIMAX_COMPACT_MASKS");
-        const bool compact_masks = compact_masks_env && std::strcmp(compact_masks_env, "1") == 0;
+        const bool compact_masks = !(compact_masks_env && std::strcmp(compact_masks_env, "0") == 0);
         const auto * mctx_msa = static_cast<const llama_kv_cache_msa_context *>(mctx);
 
         msa_kqm = inp_attn->self_attn_mask.raw;
