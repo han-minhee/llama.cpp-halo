@@ -256,6 +256,21 @@ public:
     //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member, where the pooled key is rotated
     //   pool_mask [n_pool, n_tokens]       F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
+    struct kpool_plan {
+        std::vector<int32_t> idxs;
+        std::vector<int32_t> first;
+        std::vector<std::vector<int32_t>> seq_pools;
+        std::vector<std::vector<int32_t>> order;
+        std::vector<std::vector<int32_t>> rank;
+    };
+
+    kpool_plan build_kpool_plan(const llama_ubatch * ubatch, uint32_t kpool, uint32_t n_kv) const;
+    void get_kpool_cell_pos(int32_t cell, llama_pos & t, int32_t & x, int32_t & y) const;
+    void fill_kpool_pos(const int32_t * first_cells, size_t n_first, int32_t * dst, int64_t stride) const;
+    void fill_kpool_mask_and_tail(const kpool_plan & plan, const int32_t * pool_to_slot,
+            ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, int64_t n_pool) const;
+
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -433,6 +448,8 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    bool is_full() const { return ubatches.empty(); }
+    const llama_kv_cache::slot_info & get_sinfo() const { return sinfos[i_cur]; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;

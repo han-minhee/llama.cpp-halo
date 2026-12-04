@@ -2,6 +2,8 @@
 
 #include "llama-kv-cache.h"
 
+#include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 //
@@ -72,13 +74,52 @@ public:
     llama_kv_cache * get_mla() const;
     llama_kv_cache * get_lid() const;
 
+    bool          has_pool_cache() const;
+    ggml_tensor * get_pool_tensor(int32_t il) const;
+
+    void bump_lid_cells(const std::vector<uint32_t> & cell_idxs);
+    void on_lid_update();
+
+    int64_t expected_dirty_cap(const llama_ubatch * ubatch, uint32_t kpool, uint32_t n_kv, int64_t n_pool, bool is_full) const;
+    void    set_input_kpool_cached(
+            ggml_tensor * pool_idxs, ggml_tensor * dirty_idxs, ggml_tensor * dirty_pos, ggml_tensor * dirty_dst,
+            ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, const llama_kv_cache::slot_info & sinfo_lid, uint32_t kpool, uint32_t n_kv);
+
 private:
+    struct pool_slot_entry {
+        bool valid = false;
+        uint32_t epoch = 0;
+        uint64_t hash = 0;
+        std::vector<int32_t>  members;
+        std::vector<uint64_t> cell_gens;
+        llama_pos t = 0;
+        int32_t ext_x = 0;
+        int32_t ext_y = 0;
+    };
+
+    void    invalidate_pool_cache(bool bump_cell_gens);
+    void    erase_pool_slot_bucket(int32_t slot);
+    void    insert_pool_slot_bucket(int32_t slot);
+    int32_t find_pool_slot(const int32_t * members, uint32_t kpool, uint64_t hash,
+            llama_pos t, int32_t x, int32_t y, int64_t n_pool) const;
+
     // we keep indexer KV cache hparams instance here as llama_kv_cache stores only reference to it
     llama_hparams hparams_lid;
+    llama_hparams hparams_pool;
     const uint32_t n_stream  = 1;
+
+    uint32_t pool_sink_base  = 0;
+    uint32_t pool_epoch      = 0;
+    uint64_t lid_gen_counter = 0;
 
     std::unique_ptr<llama_kv_cache> kv_mla;
     std::unique_ptr<llama_kv_cache> kv_lid;
+    std::unique_ptr<llama_kv_cache> kv_pool;
+
+    std::vector<uint64_t> lid_cell_gen;
+    std::vector<pool_slot_entry> pool_slots;
+    std::unordered_map<uint64_t, std::vector<int32_t>> pool_slot_buckets;
 };
 
 class llama_kv_cache_dsa_context : public llama_memory_context_i {
@@ -122,10 +163,19 @@ public:
     //
 
     const llama_kv_cache_context * get_mla() const;
-    const llama_kv_cache_context * get_lid()  const;
+    const llama_kv_cache_context * get_lid() const;
+
+    bool          has_pool_cache() const;
+    ggml_tensor * get_pool_tensor(int32_t il) const;
+    int64_t       expected_dirty_cap(const llama_ubatch * ubatch, uint32_t kpool, int64_t n_pool) const;
+    void          set_input_kpool_cached(
+            ggml_tensor * pool_idxs, ggml_tensor * dirty_idxs, ggml_tensor * dirty_pos, ggml_tensor * dirty_dst,
+            ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, uint32_t kpool) const;
 
 private:
-    //llama_kv_cache_dsa * kv;
+    llama_kv_cache_dsa * kv = nullptr;
+    bool is_update = false;
 
     // the index of the next ubatch to process
     size_t i_next = 0;

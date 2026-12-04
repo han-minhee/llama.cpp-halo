@@ -255,6 +255,13 @@ file(MAKE_DIRECTORY "${MODEL_DIR}")
 
 llama_test(
     test-llama-archs
+    NAME test-hy4-pool-cache
+    LABEL "main behavior backend"
+    ARGS -a ^hy_v4_flash$ --pool-cache
+)
+
+llama_test(
+    test-llama-archs
     NAME test-generate-models
     LABEL "main behavior backend"
     ARGS -o "${MODEL_DIR}"

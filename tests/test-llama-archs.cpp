@@ -179,6 +179,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --pool-cache             Check Hy4 pooled indexer cache against uncached reference\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2023,6 +2024,167 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+static void set_test_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+static int test_hy4_pool_cache(size_t seed, float stdev, int verbosity, const char * target_backend) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = static_cast<const user_data_t *>(user_data);
+        int level_verbosity = common_log_get_verbosity(level);
+        if (level_verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const llm_arch arch = LLM_ARCH_HY_V4_FLASH;
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, /*moe=*/true, /*n_layer_min=*/4);
+
+    std::vector<ggml_backend_dev_t> devs;
+    const size_t device_count = ggml_backend_dev_count();
+    for (size_t i = 0; i < device_count; i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (target_backend != nullptr && strcmp(target_backend, ggml_backend_dev_name(dev)) != 0) {
+            continue;
+        }
+        devs.push_back(dev);
+    }
+
+    if (devs.empty()) {
+        LOG_ERR("%s: no matching backend devices found\n", __func__);
+        llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+        return 1;
+    }
+
+    bool all_ok = true;
+    for (ggml_backend_dev_t dev : devs) {
+        const std::string dev_label = get_device_label(dev);
+        llama_model_ptr model;
+        try {
+            model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev });
+        } catch (const std::exception & err) {
+            LOG_ERR("%s: [%s] model load failed: %s\n", __func__, dev_label.c_str(), err.what());
+            all_ok = false;
+            continue;
+        }
+
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> prefill_a = get_tokens(11, n_vocab, seed + 1);
+        const std::vector<llama_token> decode_a  = get_tokens(10, n_vocab, seed + 2);
+        const std::vector<llama_token> decode_b  = get_tokens( 6, n_vocab, seed + 3);
+        const std::vector<llama_token> prefill_c = get_tokens( 9, n_vocab, seed + 4);
+        const std::vector<llama_token> decode_c  = get_tokens( 5, n_vocab, seed + 5);
+
+        auto run_trace = [&](const char * cache_env) -> std::vector<std::vector<float>> {
+            set_test_env("LLAMA_HY4_POOL_CACHE", cache_env);
+
+            llama_context_params ctx_params = llama_context_default_params();
+            ctx_params.n_ctx           = 256;
+            ctx_params.n_batch         = 64;
+            ctx_params.n_ubatch        = 64;
+            ctx_params.n_threads       = 4;
+            ctx_params.n_threads_batch = 4;
+            ctx_params.n_seq_max       = 2;
+            ctx_params.kv_unified      = true;
+            ctx_params.type_k          = GGML_TYPE_F32;
+            ctx_params.type_v          = GGML_TYPE_F32;
+
+            llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+
+            llama_memory_t mem = llama_get_memory(lctx.get());
+            std::vector<std::vector<float>> trace;
+            auto record_step = [&](uint32_t n_tok) {
+                const float * logits = llama_get_logits_ith(lctx.get(), (int32_t) n_tok - 1);
+                trace.emplace_back(logits, logits + n_vocab);
+            };
+
+            decode_range(lctx.get(), prefill_a.data(), (uint32_t) prefill_a.size(), 0, 0, false);
+            record_step((uint32_t) prefill_a.size());
+
+            llama_pos pos = (llama_pos) prefill_a.size();
+            for (llama_token tok : decode_a) {
+                decode_range(lctx.get(), &tok, 1, pos++, 0, true);
+                record_step(1);
+            }
+
+            if (!llama_memory_seq_rm(mem, 0, 9, -1)) {
+                throw std::runtime_error("llama_memory_seq_rm failed");
+            }
+            pos = 9;
+            for (llama_token tok : decode_b) {
+                decode_range(lctx.get(), &tok, 1, pos++, 0, true);
+                record_step(1);
+            }
+
+            llama_memory_clear(mem, true);
+            decode_range(lctx.get(), prefill_c.data(), (uint32_t) prefill_c.size(), 0, 0, false);
+            record_step((uint32_t) prefill_c.size());
+
+            pos = (llama_pos) prefill_c.size();
+            for (llama_token tok : decode_c) {
+                decode_range(lctx.get(), &tok, 1, pos++, 0, true);
+                record_step(1);
+            }
+
+            return trace;
+        };
+
+        try {
+            const auto ref_trace    = run_trace("0");
+            const auto cached_trace = run_trace("1");
+
+            double worst_abs = 0.0;
+            size_t worst_step = 0;
+            GGML_ASSERT(ref_trace.size() == cached_trace.size());
+            for (size_t s = 0; s < ref_trace.size(); s++) {
+                GGML_ASSERT(ref_trace[s].size() == cached_trace[s].size());
+                for (size_t i = 0; i < ref_trace[s].size(); i++) {
+                    const double d = std::abs((double) ref_trace[s][i] - (double) cached_trace[s][i]);
+                    if (d > worst_abs) {
+                        worst_abs = d;
+                        worst_step = s;
+                    }
+                }
+            }
+
+            const bool ok = worst_abs < 1e-5;
+            LOG("pool-cache [%s]: steps=%zu max_abs_diff=%.3e (step=%zu) -> %s\n",
+                    dev_label.c_str(), cached_trace.size(), worst_abs, worst_step, ok ? "OK" : "FAIL");
+            if (!ok) {
+                all_ok = false;
+            }
+        } catch (const std::exception & err) {
+            LOG_ERR("pool-cache [%s]: ERROR (%s)\n", dev_label.c_str(), err.what());
+            all_ok = false;
+        }
+    }
+
+    set_test_env("LLAMA_HY4_POOL_CACHE", "1");
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return all_ok ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2062,6 +2224,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool pool_cache = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2141,6 +2304,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--pool-cache") == 0) {
+            pool_cache = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2161,6 +2326,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (pool_cache) {
+            return test_hy4_pool_cache(seed, stdev, verbosity, target_backend);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
